@@ -1382,6 +1382,38 @@
       loadSuperAdminAdBanners();
       loadFollowersCount();
       loadPlatformReviews();
+      // 0. Portail Partenaires unifié (toujours à jour avec contrats, stats, objectifs, solde & retraits)
+      window.openJdsPartnerPortal = function () {
+        window.location.href = 'https://marche-app.onrender.com/?partner=1';
+      };
+
+      const initialParams = new URLSearchParams(window.location.search);
+      const initialRef = (
+        initialParams.get('ref') ||
+        initialParams.get('REF') ||
+        initialParams.get('code') ||
+        initialParams.get('referral') ||
+        ''
+      ).trim().toUpperCase();
+      if (initialRef) {
+        window.location.replace(
+          'https://marche-app.onrender.com/?mode=signup&ref=' + encodeURIComponent(initialRef)
+        );
+        return;
+      }
+      if (initialParams.get('partner') === '1') {
+        window.location.replace('https://marche-app.onrender.com/?partner=1');
+        return;
+      }
+      // Nettoyer tout ancien code fantôme en cache lorsque le visiteur vient sans lien de parrainage
+      try {
+        localStorage.removeItem('bc_pending_ref_code');
+        localStorage.removeItem('pendingReferralCode');
+        localStorage.removeItem('pendingReferralCodeAt');
+        document.cookie = 'bc_jds_ref_code=; Path=/; Max-Age=0';
+        document.cookie = 'bc_jds_ref_code=; Domain=.benin-connect.com; Path=/; Max-Age=0';
+      } catch (e) {}
+
       loadPlatformNews();
       trackBcEvent('page_view', 'home');
 
@@ -1393,13 +1425,6 @@
       if (window.supabase && !window.sb) {
         window.sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
         const params = new URLSearchParams(window.location.search);
-        const refCode = params.get('ref') || params.get('code');
-        if (refCode) {
-          localStorage.setItem('bc_pending_ref_code', refCode.trim().toUpperCase());
-        }
-        if (params.get('partner') === '1' && window.openJdsPartnerPortal) {
-          setTimeout(() => window.openJdsPartnerPortal(), 200);
-        }
         checkUserSession().then(() => {
           if (params.get('review') === '1') {
             openGiveReviewModal();
@@ -2212,7 +2237,6 @@
     }
   </script>
 
-  <!-- Portail JDS PARTENAIRES (chargé en différé) -->
-  <script src="jds-portal.js" defer></script>
+  <!-- Portail JDS PARTENAIRES unifié via https://marche-app.onrender.com/?partner=1 -->
 </body>
 </html>
