@@ -1500,22 +1500,294 @@
       } catch (e) {}
     }
 
-    // ================= SECTION 8 : CHARGEMENT RAPIDE ET INFAILLIBLE DES PRODUITS DE MARCHÉ D'AUJOURD'HUI =================
+    // ================= SECTION 8 : CHARGEMENT RAPIDE, CACHE 30 JOURS & HORS CONNEXION DES APERÇUS MARCHÉ D'AUJOURD'HUI =================
+    const BC_PREVIEW_DB_NAME = 'bc_product_preview_cache_v1';
+    const BC_PREVIEW_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 jours glissants
+    const BC_PREVIEW_MAX_BYTES = 10 * 1024 * 1024; // 10 Mo max pour les aperçus Bénin Connect
+    const BC_PREVIEW_IMG_CACHE = 'bc-preview-images-v1';
+
+    function openBcPreviewDB() {
+      if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+      return new Promise((resolve) => {
+        try {
+          const req = indexedDB.open(BC_PREVIEW_DB_NAME, 1);
+          req.onupgradeneeded = (ev) => {
+            const db = ev.target.result;
+            if (!db.objectStoreNames.contains('previews')) db.createObjectStore('previews', { keyPath: 'id' });
+            if (!db.objectStoreNames.contains('images')) db.createObjectStore('images', { keyPath: 'key' });
+            if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'key' });
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+        } catch (e) { resolve(null); }
+      });
+    }
+
+    async function bcIdbGetAll(store) {
+      const db = await openBcPreviewDB();
+      if (!db) return [];
+      return new Promise((resolve) => {
+        try {
+          const req = db.transaction(store, 'readonly').objectStore(store).getAll();
+          req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+          req.onerror = () => resolve([]);
+        } catch (e) { resolve([]); }
+      });
+    }
+
+    async function bcIdbGet(store, key) {
+      const db = await openBcPreviewDB();
+      if (!db) return null;
+      return new Promise((resolve) => {
+        try {
+          const req = db.transaction(store, 'readonly').objectStore(store).get(key);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => resolve(null);
+        } catch (e) { resolve(null); }
+      });
+    }
+
+    async function bcIdbPut(store, val) {
+      const db = await openBcPreviewDB();
+      if (!db) return;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(store, 'readwrite');
+          tx.objectStore(store).put(val);
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+        } catch (e) { resolve(false); }
+      });
+    }
+
+    async function bcIdbDelete(store, key) {
+      const db = await openBcPreviewDB();
+      if (!db) return;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(store, 'readwrite');
+          tx.objectStore(store).delete(key);
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+        } catch (e) { resolve(false); }
+      });
+    }
+
+    function bcDataUrlToBlob(dataUrl) {
+      try {
+        const [hdr, b64] = String(dataUrl).split(',');
+        const mime = (hdr.match(/data:([^;]+);/i) || [])[1] || 'image/jpeg';
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new Blob([bytes], { type: mime });
+      } catch (e) { return null; }
+    }
+
+    async function bcGetCachedImage(productId, expectedVersion) {
+      const key = 'bc_prod:' + productId;
+      const meta = await bcIdbGet('images', key);
+      const now = Date.now();
+      if (!meta) return null;
+      if (now - (meta.lastUsedAt || meta.cachedAt || 0) > BC_PREVIEW_TTL_MS) {
+        await bcDeleteCachedImage(key);
+        return null;
+      }
+      if (expectedVersion && meta.version && meta.version !== expectedVersion) {
+        await bcDeleteCachedImage(key);
+        return null;
+      }
+      meta.lastUsedAt = now;
+      bcIdbPut('images', meta).catch(() => {});
+
+      if (typeof caches !== 'undefined') {
+        try {
+          const cache = await caches.open(BC_PREVIEW_IMG_CACHE);
+          const resp = await cache.match(window.location.origin + '/__bc_img__/' + encodeURIComponent(key));
+          if (resp) {
+            const blob = await resp.blob();
+            if (blob && blob.size > 0) return URL.createObjectURL(blob);
+          }
+        } catch (e) {}
+      }
+      if (meta.blob instanceof Blob) return URL.createObjectURL(meta.blob);
+      return null;
+    }
+
+    async function bcSaveCachedImage(productId, rawImg, version) {
+      const key = 'bc_prod:' + productId;
+      const now = Date.now();
+      let blob = null;
+      if (typeof rawImg === 'string' && rawImg.startsWith('data:')) {
+        blob = bcDataUrlToBlob(rawImg);
+      } else if (typeof rawImg === 'string' && /^https?:\/\//i.test(rawImg)) {
+        try {
+          const r = await fetch(rawImg, { mode: 'cors', cache: 'default' });
+          if (r.ok) blob = await r.blob();
+        } catch (e) { return rawImg; }
+      }
+      if (!blob || blob.size === 0) return rawImg;
+
+      let storedInCacheApi = false;
+      if (typeof caches !== 'undefined' && typeof Response !== 'undefined') {
+        try {
+          const cache = await caches.open(BC_PREVIEW_IMG_CACHE);
+          await cache.put(
+            window.location.origin + '/__bc_img__/' + encodeURIComponent(key),
+            new Response(blob, {
+              status: 200,
+              headers: {
+                'Content-Type': blob.type || 'image/jpeg',
+                'Cache-Control': 'public, max-age=2592000'
+              }
+            })
+          );
+          storedInCacheApi = true;
+        } catch (e) {}
+      }
+
+      await bcIdbPut('images', {
+        key,
+        productId,
+        version: String(version || ''),
+        sizeBytes: blob.size,
+        blob: storedInCacheApi ? null : blob,
+        cachedAt: now,
+        lastUsedAt: now
+      });
+      return URL.createObjectURL(blob);
+    }
+
+    async function bcDeleteCachedImage(key) {
+      await bcIdbDelete('images', key);
+      if (typeof caches !== 'undefined') {
+        try {
+          const cache = await caches.open(BC_PREVIEW_IMG_CACHE);
+          await cache.delete(window.location.origin + '/__bc_img__/' + encodeURIComponent(key));
+        } catch (e) {}
+      }
+    }
+
+    async function bcCleanupExpiredPreviews(nowMs = Date.now()) {
+      try {
+        const imgs = await bcIdbGetAll('images');
+        const validImgs = [];
+        let totalBytes = 0;
+        for (const im of imgs) {
+          if (nowMs - (im.lastUsedAt || im.cachedAt || 0) > BC_PREVIEW_TTL_MS) {
+            await bcDeleteCachedImage(im.key);
+          } else {
+            validImgs.push(im);
+            totalBytes += Number(im.sizeBytes || 0);
+          }
+        }
+        if (totalBytes > BC_PREVIEW_MAX_BYTES) {
+          validImgs.sort((a, b) => (a.lastUsedAt || 0) - (b.lastUsedAt || 0));
+          for (const im of validImgs) {
+            if (totalBytes <= BC_PREVIEW_MAX_BYTES * 0.8) break;
+            await bcDeleteCachedImage(im.key);
+            totalBytes -= Number(im.sizeBytes || 0);
+          }
+        }
+        const prevs = await bcIdbGetAll('previews');
+        for (const p of prevs) {
+          if (nowMs - (p.lastUsedAt || p.cachedAt || 0) > BC_PREVIEW_TTL_MS) {
+            await bcIdbDelete('previews', p.id);
+          }
+        }
+      } catch (e) {}
+    }
+
+    function renderHomePreviewCards(grid, list, isOfflineRender, lastSyncAt) {
+      const offlineBanner = isOfflineRender
+        ? `<div style="grid-column:1/-1; background:#fef3c7; border:1px solid #f59e0b; color:#92400e; padding:10px 14px; border-radius:12px; font-size:12px; font-weight:700; margin-bottom:4px;">
+            📡 Aperçus enregistrés localement hors connexion${lastSyncAt ? ' (màj : ' + new Date(lastSyncAt).toLocaleString('fr-FR') + ')' : ''}. Les prix et disponibilités peuvent avoir évolué.
+          </div>`
+        : '';
+
+      grid.innerHTML = offlineBanner + list.slice(0, 6).map(p => {
+        const price = Number(p.price || 0).toLocaleString('fr-FR') + ' FCFA';
+        const vName = p.vendorName || 'Commerçant vérifié';
+        const city = p.city || 'Parakou';
+        return `
+          <article class="prod-card">
+            <a href="https://marche.benin-connect.com/?product=${encodeURIComponent(p.id)}" class="prod-img-wrap" id="prod-img-box-${escHtml(p.id)}">
+              <span class="prod-img-placeholder" aria-hidden="true">🛍️</span>
+              <span class="prod-city">📍 ${escHtml(city)}</span>
+            </a>
+            <div class="prod-body">
+              <h3 class="prod-title">${escHtml(p.name)}</h3>
+              <div class="prod-price">${price}</div>
+              <div class="prod-vendor">🏪 ${escHtml(vName)}</div>
+              <a href="https://marche.benin-connect.com/?product=${encodeURIComponent(p.id)}" class="btn bc-btn-outline" style="width:100%; padding:9px; font-size:13px;">
+                Voir sur Marché d'Aujourd'hui →
+              </a>
+            </div>
+          </article>
+        `;
+      }).join('');
+    }
+
+    async function hydrateHomePreviewImages(list, allowNetwork) {
+      for (const p of list.slice(0, 6)) {
+        try {
+          const version = String(p.updated_at || p.created_at || '');
+          let imgSrc = await bcGetCachedImage(p.id, version);
+          if (!imgSrc && allowNetwork && navigator.onLine !== false) {
+            const imgRes = await sbRestGet(`products?select=images,updated_at&id=eq.${encodeURIComponent(p.id)}&limit=1`);
+            const row = Array.isArray(imgRes.data) ? imgRes.data[0] : null;
+            const firstImg = (row && Array.isArray(row.images) && row.images[0]) ? row.images[0] : '';
+            if (firstImg) {
+              imgSrc = await bcSaveCachedImage(p.id, firstImg, row?.updated_at || version);
+            }
+          }
+          if (!imgSrc) continue;
+          const box = document.getElementById(`prod-img-box-${p.id}`);
+          if (!box) continue;
+          const city = p.city || 'Parakou';
+          box.innerHTML = `
+            <img src="${escHtml(imgSrc)}" alt="${escHtml(p.name)}" loading="lazy" decoding="async" />
+            <span class="prod-city">📍 ${escHtml(city)}</span>
+          `;
+        } catch (e) {}
+      }
+    }
+
     async function loadHomeSelection() {
       const grid = document.getElementById('home-products-grid');
       if (!grid) return;
 
-      try {
-        // Étape 1 : Charger les métadonnées légères des 6 produits actifs (~1.2 Ko au lieu de 1.1 Mo !)
-        const [prodRes, vendRes] = await Promise.all([
-          sbRestGet('products?select=id,vendor_id,name,price,city,is_boosted,created_at&is_active=eq.true&order=is_boosted.desc,created_at.desc&limit=6'),
-          sbRestGet('vendors?select=id,full_name,city')
-        ]);
+      // Nettoyage progressif différé (30 jours) sans bloquer le chargement
+      setTimeout(() => bcCleanupExpiredPreviews(), 2500);
 
+      // 1. Affichage immédiat depuis le cache local persistant (0 octet Supabase !)
+      const cachedRows = (await bcIdbGetAll('previews'))
+        .filter(p => p && p.id && Date.now() - (p.lastUsedAt || p.cachedAt || 0) <= BC_PREVIEW_TTL_MS)
+        .sort((a, b) => (b.is_boosted ? 1 : 0) - (a.is_boosted ? 1 : 0) || new Date(b.created_at || 0) - new Date(a.created_at || 0));
+      const metaSync = await bcIdbGet('meta', 'lastSyncAt');
+      const isOffline = navigator.onLine === false;
+
+      if (cachedRows.length > 0) {
+        renderHomePreviewCards(grid, cachedRows, isOffline, metaSync?.value || null);
+        await hydrateHomePreviewImages(cachedRows, false);
+        if (isOffline) return;
+      } else if (isOffline) {
+        grid.innerHTML = `
+          <div style="grid-column:1/-1; text-align:center; padding:28px; background:var(--gray-bg); border-radius:16px; border:1px solid var(--border); color:var(--text-sub);">
+            <p style="font-weight:700; margin-bottom:10px;">📡 Mode hors connexion — Aucun aperçu produit encore enregistré localement.</p>
+            <a href="https://marche.benin-connect.com" class="btn bc-btn-blue">Ouvrir Marché d'Aujourd'hui →</a>
+          </div>
+        `;
+        return;
+      }
+
+      try {
+        // 2. Requête métadonnées ciblée ultra-légère (~1.2 Ko au lieu de >1 Mo !)
+        const prodRes = await sbRestGet('products?select=id,vendor_id,name,price,city,is_boosted,created_at,updated_at&is_active=eq.true&order=is_boosted.desc,created_at.desc&limit=6');
         const products6 = Array.isArray(prodRes.data) ? prodRes.data : [];
-        const vendorsList = Array.isArray(vendRes.data) ? vendRes.data : [];
 
         if (prodRes.error || !Array.isArray(prodRes.data)) {
+          if (cachedRows.length > 0) return;
           grid.innerHTML = `
             <div style="grid-column:1/-1; text-align:center; padding:28px; background:var(--gray-bg); border-radius:16px; border:1px solid var(--border); color:var(--text-sub);">
               <p style="font-weight:700; margin-bottom:10px;">Découvrez tous les articles disponibles directement sur la marketplace.</p>
@@ -1534,53 +1806,41 @@
           return;
         }
 
+        // Récupérer UNIQUEMENT les vendeurs des 6 produits (et non tous les vendeurs)
+        const vendorIds = [...new Set(products6.map(p => p.vendor_id).filter(Boolean))];
         const vMap = {};
-        vendorsList.forEach(v => {
-          if (v.id && v.full_name) vMap[v.id] = v.full_name.trim();
-        });
+        if (vendorIds.length > 0) {
+          const vendRes = await sbRestGet(`vendors?select=id,full_name,city&id=in.(${vendorIds.map(encodeURIComponent).join(',')})`);
+          (Array.isArray(vendRes.data) ? vendRes.data : []).forEach(v => {
+            if (v.id && v.full_name) vMap[v.id] = v.full_name.trim();
+          });
+        }
 
-        // Affichage immédiat des 6 cartes produits
-        grid.innerHTML = products6.slice(0, 6).map(p => {
-          const price = Number(p.price || 0).toLocaleString('fr-FR') + ' FCFA';
-          const vName = vMap[p.vendor_id] || 'Commerçant vérifié';
-          const city = p.city || 'Parakou';
+        const now = Date.now();
+        const freshIds = new Set(products6.map(p => p.id));
+        // Retirer du cache local les anciens aperçus qui ne sont plus dans le top 6 actif
+        for (const old of cachedRows) {
+          if (!freshIds.has(old.id)) {
+            await bcIdbDelete('previews', old.id);
+          }
+        }
 
-          return `
-            <article class="prod-card">
-              <a href="https://marche.benin-connect.com/?product=${encodeURIComponent(p.id)}" class="prod-img-wrap" id="prod-img-box-${escHtml(p.id)}">
-                <span class="prod-img-placeholder" aria-hidden="true">🛍️</span>
-                <span class="prod-city">📍 ${escHtml(city)}</span>
-              </a>
-              <div class="prod-body">
-                <h3 class="prod-title">${escHtml(p.name)}</h3>
-                <div class="prod-price">${price}</div>
-                <div class="prod-vendor">🏪 ${escHtml(vName)}</div>
-                <a href="https://marche.benin-connect.com/?product=${encodeURIComponent(p.id)}" class="btn bc-btn-outline" style="width:100%; padding:9px; font-size:13px;">
-                  Voir sur Marché d'Aujourd'hui →
-                </a>
-              </div>
-            </article>
-          `;
-        }).join('');
+        const enriched = products6.map(p => ({
+          ...p,
+          vendorName: vMap[p.vendor_id] || 'Commerçant vérifié',
+          cachedAt: now,
+          lastUsedAt: now
+        }));
+        for (const item of enriched) {
+          await bcIdbPut('previews', item);
+        }
+        await bcIdbPut('meta', { key: 'lastSyncAt', value: now });
 
-        // Étape 2 : Charger l'image de chaque produit individuellement en arrière-plan sans jamais bloquer l'affichage
-        products6.slice(0, 6).forEach(async (p) => {
-          try {
-            const imgRes = await sbRestGet(`products?select=images&id=eq.${encodeURIComponent(p.id)}&limit=1`);
-            const row = Array.isArray(imgRes.data) ? imgRes.data[0] : null;
-            const firstImg = (row && Array.isArray(row.images) && row.images[0]) ? row.images[0] : '';
-            if (!firstImg) return;
-
-            const box = document.getElementById(`prod-img-box-${p.id}`);
-            if (!box) return;
-            const city = p.city || 'Parakou';
-            box.innerHTML = `
-              <img src="${escHtml(firstImg)}" alt="${escHtml(p.name)}" loading="lazy" decoding="async" />
-              <span class="prod-city">📍 ${escHtml(city)}</span>
-            `;
-          } catch (e) {}
-        });
+        renderHomePreviewCards(grid, enriched, false, now);
+        // 3. Charger uniquement les images absentes ou modifiées (0 octet si déjà en cache !)
+        await hydrateHomePreviewImages(enriched, true);
       } catch (err) {
+        if (cachedRows.length > 0) return;
         grid.innerHTML = `
           <div style="grid-column:1/-1; text-align:center; padding:28px; background:var(--gray-bg); border-radius:16px; border:1px solid var(--border); color:var(--text-sub);">
             <p style="font-weight:700; margin-bottom:10px;">Accédez directement au catalogue complet sur Marché d'Aujourd'hui.</p>
@@ -1589,6 +1849,10 @@
         `;
       }
     }
+
+    window.addEventListener('online', () => {
+      loadHomeSelection();
+    });
 
     // ================= SESSION EXISTANTE (POUR AVIS & ADMIN UNIQUEMENT — PAS DE CRÉATION DE COMPTE) =================
     async function checkUserSession() {
