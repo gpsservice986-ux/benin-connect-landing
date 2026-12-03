@@ -1505,6 +1505,13 @@
     const BC_PREVIEW_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 jours glissants
     const BC_PREVIEW_MAX_BYTES = 10 * 1024 * 1024; // 10 Mo max pour les aperçus Bénin Connect
     const BC_PREVIEW_IMG_CACHE = 'bc-preview-images-v1';
+    const bcImgUrlMem = new Map(); // productId -> { url, version }
+
+    if ('serviceWorker' in navigator && (window.location.protocol === 'https:' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js').catch(() => {});
+      });
+    }
 
     function openBcPreviewDB() {
       if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -1600,17 +1607,30 @@
       meta.lastUsedAt = now;
       bcIdbPut('images', meta).catch(() => {});
 
+      const mem = bcImgUrlMem.get(productId);
+      if (mem && (!expectedVersion || !mem.version || mem.version === expectedVersion)) {
+        return mem.url;
+      }
+
       if (typeof caches !== 'undefined') {
         try {
           const cache = await caches.open(BC_PREVIEW_IMG_CACHE);
           const resp = await cache.match(window.location.origin + '/__bc_img__/' + encodeURIComponent(key));
           if (resp) {
             const blob = await resp.blob();
-            if (blob && blob.size > 0) return URL.createObjectURL(blob);
+            if (blob && blob.size > 0) {
+              const url = URL.createObjectURL(blob);
+              bcImgUrlMem.set(productId, { url, version: meta.version || expectedVersion || '' });
+              return url;
+            }
           }
         } catch (e) {}
       }
-      if (meta.blob instanceof Blob) return URL.createObjectURL(meta.blob);
+      if (meta.blob instanceof Blob) {
+        const url = URL.createObjectURL(meta.blob);
+        bcImgUrlMem.set(productId, { url, version: meta.version || expectedVersion || '' });
+        return url;
+      }
       return null;
     }
 
@@ -1655,10 +1675,22 @@
         cachedAt: now,
         lastUsedAt: now
       });
-      return URL.createObjectURL(blob);
+      const prevMem = bcImgUrlMem.get(productId);
+      if (prevMem && prevMem.url && prevMem.url.startsWith('blob:')) {
+        try { URL.revokeObjectURL(prevMem.url); } catch (e) {}
+      }
+      const objUrl = URL.createObjectURL(blob);
+      bcImgUrlMem.set(productId, { url: objUrl, version: String(version || '') });
+      return objUrl;
     }
 
     async function bcDeleteCachedImage(key) {
+      const pid = String(key || '').replace(/^bc_prod:/, '');
+      const prevMem = bcImgUrlMem.get(pid);
+      if (prevMem && prevMem.url && prevMem.url.startsWith('blob:')) {
+        try { URL.revokeObjectURL(prevMem.url); } catch (e) {}
+      }
+      bcImgUrlMem.delete(pid);
       await bcIdbDelete('images', key);
       if (typeof caches !== 'undefined') {
         try {
@@ -1709,10 +1741,14 @@
         const price = Number(p.price || 0).toLocaleString('fr-FR') + ' FCFA';
         const vName = p.vendorName || 'Commerçant vérifié';
         const city = p.city || 'Parakou';
+        const memImg = bcImgUrlMem.get(p.id)?.url;
+        const imgInner = memImg
+          ? `<img src="${escHtml(memImg)}" alt="${escHtml(p.name)}" loading="lazy" decoding="async" />`
+          : `<span class="prod-img-placeholder" aria-hidden="true">🛍️</span>`;
         return `
           <article class="prod-card">
             <a href="https://marche.benin-connect.com/?product=${encodeURIComponent(p.id)}" class="prod-img-wrap" id="prod-img-box-${escHtml(p.id)}">
-              <span class="prod-img-placeholder" aria-hidden="true">🛍️</span>
+              ${imgInner}
               <span class="prod-city">📍 ${escHtml(city)}</span>
             </a>
             <div class="prod-body">
@@ -1783,8 +1819,11 @@
 
       try {
         // 2. Requête métadonnées ciblée ultra-légère (~1.2 Ko au lieu de >1 Mo !)
-        const prodRes = await sbRestGet('products?select=id,vendor_id,name,price,city,is_boosted,created_at,updated_at&is_active=eq.true&order=is_boosted.desc,created_at.desc&limit=6');
-        const products6 = Array.isArray(prodRes.data) ? prodRes.data : [];
+        const prodRes = await sbRestGet('products?select=id,vendor_id,name,price,city,is_boosted,created_at,updated_at,expires_at&is_active=eq.true&order=is_boosted.desc,created_at.desc&limit=10');
+        const nowCheck = Date.now();
+        const products6 = (Array.isArray(prodRes.data) ? prodRes.data : [])
+          .filter(p => !p.expires_at || new Date(p.expires_at).getTime() > nowCheck)
+          .slice(0, 6);
 
         if (prodRes.error || !Array.isArray(prodRes.data)) {
           if (cachedRows.length > 0) return;
@@ -1806,11 +1845,18 @@
           return;
         }
 
-        // Récupérer UNIQUEMENT les vendeurs des 6 produits (et non tous les vendeurs)
+        // Récupérer UNIQUEMENT les vendeurs des 6 produits (vendors + repli profiles pour ne jamais afficher "Commerçant vérifié" à tort)
         const vendorIds = [...new Set(products6.map(p => p.vendor_id).filter(Boolean))];
         const vMap = {};
         if (vendorIds.length > 0) {
-          const vendRes = await sbRestGet(`vendors?select=id,full_name,city&id=in.(${vendorIds.map(encodeURIComponent).join(',')})`);
+          const idsParam = vendorIds.map(encodeURIComponent).join(',');
+          const [vendRes, profRes] = await Promise.all([
+            sbRestGet(`vendors?select=id,full_name,city&id=in.(${idsParam})`),
+            sbRestGet(`profiles?select=id,full_name,city&id=in.(${idsParam})`)
+          ]);
+          (Array.isArray(profRes.data) ? profRes.data : []).forEach(pr => {
+            if (pr.id && pr.full_name) vMap[pr.id] = pr.full_name.trim();
+          });
           (Array.isArray(vendRes.data) ? vendRes.data : []).forEach(v => {
             if (v.id && v.full_name) vMap[v.id] = v.full_name.trim();
           });
@@ -1836,7 +1882,11 @@
         }
         await bcIdbPut('meta', { key: 'lastSyncAt', value: now });
 
-        renderHomePreviewCards(grid, enriched, false, now);
+        const prevSig = cachedRows.slice(0, 6).map(p => `${p.id}|${p.name}|${p.price}|${p.vendorName}|${p.city}`).join(';;');
+        const nextSig = enriched.slice(0, 6).map(p => `${p.id}|${p.name}|${p.price}|${p.vendorName}|${p.city}`).join(';;');
+        if (cachedRows.length === 0 || prevSig !== nextSig) {
+          renderHomePreviewCards(grid, enriched, false, now);
+        }
         // 3. Charger uniquement les images absentes ou modifiées (0 octet si déjà en cache !)
         await hydrateHomePreviewImages(enriched, true);
       } catch (err) {
